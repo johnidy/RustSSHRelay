@@ -10,6 +10,10 @@
 //! SSH itself stays end-to-end between B and A's sshd; the relay only splices
 //! ciphertext.
 
+/// Crate version. Single source of truth: the `version` field in Cargo.toml,
+/// embedded at compile time and shown by `--version` and startup logs.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub mod agent;
 pub mod proto;
 pub mod server;

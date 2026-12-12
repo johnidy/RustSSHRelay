@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use rustsshrelay::server::{Route, Server, ServerConfig};
+use rustsshrelay::VERSION;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -84,7 +85,7 @@ async fn main() -> Result<()> {
         visitor_ports,
     })
     .await?;
-    info!(control = %server.control_addr(), "relay server listening");
+    info!(version = VERSION, control = %server.control_addr(), "relay server listening");
     for (name, addr) in server.route_addrs() {
         info!(route = %addr, agent = %name, "visitor route");
     }

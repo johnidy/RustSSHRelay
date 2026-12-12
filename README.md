@@ -150,6 +150,29 @@ cargo fmt
 
 协议：`[u32 BE 长度][JSON]` 帧（≤64KiB），消息 `login / login_ok / login_err / new_work / work / work_ok / work_err / ping / pong`；work 连接握手后切换裸字节流。详见[详细设计](docs/03-detailed-design.md)。
 
+## 版本与发布
+
+- **版本单一来源**：`Cargo.toml` 的 `version` 字段，编译期嵌入二进制（`rustsshrelay::VERSION`）。
+- **查看版本**：`sshrelay-server --version` / `sshrelay-agent --version`；两者启动日志第一行也带 `version=` 字段，便于运维确认线上跑的是哪个版本。
+- **版本号规范**：[语义化版本](https://semver.org/lang/zh-CN/)——MAJOR：不兼容的协议/CLI 变更；MINOR：向下兼容的功能新增；PATCH：向下兼容的修复。0.x 阶段协议可能演进，server 与 agent 建议成对升级。
+- **变更记录**：[CHANGELOG.md](CHANGELOG.md)（Keep a Changelog 格式），每次发布把 `[Unreleased]` 内容移入新版本小节。
+
+**发布步骤**（以 0.2.0 为例）：
+
+```bash
+# 1. 改 Cargo.toml：version = "0.2.0"，然后同步 Cargo.lock
+cargo check
+# 2. 质量门禁全绿
+cargo fmt && cargo clippy --all-targets -- -D warnings && cargo test
+# 3. 更新 CHANGELOG.md：[Unreleased] → ## [0.2.0] - <日期>
+# 4. 提交并打附注标签
+git commit -am "release: v0.2.0"
+git tag -a v0.2.0 -m "v0.2.0"
+git push origin main v0.2.0
+# 5. 构建发布二进制并按「生产部署」升级 VPS 与各 A
+cargo build --release
+```
+
 ## License
 
 [MIT](LICENSE)

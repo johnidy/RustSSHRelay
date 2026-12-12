@@ -4,6 +4,8 @@ use anyhow::{bail, Result};
 use clap::Parser;
 use rustsshrelay::agent::{run, AgentConfig};
 use rustsshrelay::proto::valid_name;
+use rustsshrelay::VERSION;
+use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser, Debug)]
@@ -44,6 +46,7 @@ async fn main() -> Result<()> {
             args.name
         );
     }
+    info!(version = VERSION, agent = %args.name, server = %args.server, local = %args.local, "sshrelay-agent starting");
     run(AgentConfig {
         name: args.name,
         server: args.server,

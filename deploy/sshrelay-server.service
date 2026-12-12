@@ -1,0 +1,27 @@
+# RustSSHRelay server (VPS side).
+# Install:
+#   sudo cp sshrelay-server /usr/local/bin/
+#   sudo mkdir -p /etc/sshrelay && sudo cp token.env.example /etc/sshrelay/token.env
+#   sudo chmod 600 /etc/sshrelay/token.env   # then edit the token inside
+#   sudo cp sshrelay-server.service /etc/systemd/system/
+#   # edit --route below to match your fleet (ports must be in 12000-12100 by default)
+#   sudo systemctl daemon-reload && sudo systemctl enable --now sshrelay-server
+[Unit]
+Description=RustSSHRelay server (VPS side)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/sshrelay/token.env
+ExecStart=/usr/local/bin/sshrelay-server --control-addr 0.0.0.0:7000 --route 12000=home-a --route 12001=office-a
+Restart=always
+RestartSec=3
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

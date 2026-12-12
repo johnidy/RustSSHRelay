@@ -1,0 +1,28 @@
+# RustSSHRelay agent (machine A side). Same unit on every A machine;
+# per-machine values (SSHRELAY_NAME, SSHRELAY_SERVER, SSHRELAY_TOKEN) come
+# from /etc/sshrelay/token.env.
+# Install:
+#   sudo cp sshrelay-agent /usr/local/bin/
+#   sudo mkdir -p /etc/sshrelay && sudo cp token.env.example /etc/sshrelay/token.env
+#   sudo chmod 600 /etc/sshrelay/token.env   # then edit token/server/name inside
+#   sudo cp sshrelay-agent.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now sshrelay-agent
+[Unit]
+Description=RustSSHRelay agent (machine A side)
+After=network-online.target ssh.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/sshrelay/token.env
+ExecStart=/usr/local/bin/sshrelay-agent --local 127.0.0.1:22
+Restart=always
+RestartSec=3
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

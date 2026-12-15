@@ -5,6 +5,7 @@
 #   sudo chmod 600 /etc/sshrelay/token.env   # then edit the token inside
 #   sudo cp sshrelay-server.service /etc/systemd/system/
 #   # edit --route below to match your fleet (ports must be in 12000-12100 by default)
+#   # For wss:// on port 443 (restricted machine A networks), see comments below.
 #   sudo systemctl daemon-reload && sudo systemctl enable --now sshrelay-server
 [Unit]
 Description=RustSSHRelay server (VPS side)
@@ -14,7 +15,14 @@ Wants=network-online.target
 [Service]
 Type=simple
 EnvironmentFile=/etc/sshrelay/token.env
+# Default raw TCP mode (:7000):
 ExecStart=/usr/local/bin/sshrelay-server --control-addr 0.0.0.0:7000 --route 12000=home-a --route 12001=office-a
+# Native wss:// mode on port 443 (no domain required; generate certs via deploy/gen-ip-cert.sh):
+#   1. Keep /etc/sshrelay/server.key chmod 600 root:root (LoadCredential passes it safely to DynamicUser)
+#   2. Comment out the ExecStart above and uncomment the three lines below
+#AmbientCapabilities=CAP_NET_BIND_SERVICE
+#LoadCredential=tls_key:/etc/sshrelay/server.key
+#ExecStart=/usr/local/bin/sshrelay-server --control-addr 0.0.0.0:443 --control-transport ws --ws-path /ws --tls-cert /etc/sshrelay/server.pem --tls-key ${CREDENTIALS_DIRECTORY}/tls_key --route 12000=home-a --route 12001=office-a
 Restart=always
 RestartSec=3
 DynamicUser=yes

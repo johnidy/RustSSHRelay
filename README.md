@@ -15,7 +15,7 @@ Rust 实现的通过 VPS 中继 SSH —— 让没有公网 IP、藏在 NAT 后�
 
 **工作原理**：每台 A 上的 agent 主动外连 VPS 注册（穿透 NAT）；B 连入 VPS 上对应 A 的 visitor 端口时，server 通知该 A 的 agent 建立一条 work 连接，配对后双向透明转发。**SSH 的握手/认证/加密始终在 B ↔ A 的 sshd 之间端到端进行，VPS 只转发密文**，B 照常校验 A 的 host key。
 
-**特性**：多 A 注册与静态端口路由（默认范围 12000–12100）· 多 B 并发 · token 鉴权 · 心跳保活（30s/90s）· 断线指数退避自动重连 · 同名顶替/故障隔离 · 跨机 work 归属校验 · 结构化日志（`RUST_LOG`）。
+**特性**：多 A 注册与静态端口路由（默认范围 12000–12100）· **`wss://`（WebSocket over TLS，支持无域名自签 IP 证书）+ `HTTPS_PROXY`（HTTP `CONNECT` 代理）穿透受限网页网络** · 多 B 并发 · token 鉴权 · 心跳保活（30s/90s + WS 传输层 Ping）· 断线指数退避自动重连 · 同名顶替/故障隔离 · 跨机 work 归属校验 · 结构化日志（`RUST_LOG`）。
 
 设计文档：[需求](docs/01-requirements.md) · [总体方案](docs/02-architecture.md) · [详细设计](docs/03-detailed-design.md)
 
@@ -110,13 +110,66 @@ Host office-a
 4. 新 A 按上面步骤部署 agent（`SSHRELAY_NAME=<新name>`）；
 5. B 端 `ssh -p <新端口> user@VPS` 验证 `hostname`。
 
+### 5. 受限网络（A 端仅允许网页 / HTTP 代理，无需域名）：`wss://` + `HTTPS_PROXY`
+
+当 A 端防火墙封锁 7000 端口、仅放行 443 网页流量或强制走企业 HTTP 代理时，可将 **A ↔ VPS** 链路切换为 **`wss://`（WebSocket over TLS）**；**B 端完全不受影响**，仍用标准 `ssh -p <端口> user@VPS`。
+
+#### 5.1 无域名推荐部署（VPS 原生 `wss://` 直听 443）
+
+1. **在 VPS 生成私有 CA + 绑定 VPS 公网 IP 的 SAN 证书**（有效期默认 10 年）：
+   ```bash
+   sudo ./deploy/gen-ip-cert.sh <VPS_IP> /etc/sshrelay
+   # 生成 /etc/sshrelay/server.pem、/etc/sshrelay/server.key（chmod 600）与 /etc/sshrelay/ca.pem
+   ```
+2. **VPS 启用 443 原生 WSS**（修改 `/etc/systemd/system/sshrelay-server.service`，取消其中 `AmbientCapabilities`、`LoadCredential` 与 443 `ExecStart` 三行的注释——`LoadCredential` 让 `DynamicUser` 安全读取 `chmod 600` 的 `server.key`）：
+   ```bash
+   sudo ufw allow 443/tcp && sudo ufw allow 12000:12100/tcp
+   sudo systemctl daemon-reload && sudo systemctl restart sshrelay-server
+   ```
+3. **每台 A 机拷贝公钥 `ca.pem` 并配置 `wss://`（及可选代理）**：
+   ```bash
+   # 将 VPS 的 /etc/sshrelay/ca.pem（不含私钥）拷到每台 A 的 /etc/sshrelay/ca.pem
+   # 编辑 A 的 /etc/sshrelay/token.env：
+   SSHRELAY_TOKEN=<与 VPS 相同的 token>
+   SSHRELAY_NAME=home-a
+   SSHRELAY_SERVER=wss://<VPS_IP>/ws
+   SSHRELAY_CA_CERT=/etc/sshrelay/ca.pem
+   # 如 A 端通过 HTTP 代理上网则配置（直连可省略；特殊字符如 @ 需 URL 编码为 %40）：
+   HTTPS_PROXY=http://proxy.local:8080
+   # 随后重启 agent：
+   sudo systemctl restart sshrelay-agent
+   ```
+
+#### 5.2 可选：VPS 443 已被 Nginx/Caddy 占用（反代明文 `ws://`）
+
+`sshrelay-server` 监听 `127.0.0.1:7000 --control-transport ws --ws-path /relay-ws`（不传 `--tls-*`），由 Nginx 在 443 终结 TLS 并反代该路径：
+
+```nginx
+location = /relay-ws {
+    proxy_pass http://127.0.0.1:7000;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+    proxy_buffering off;
+}
+```
+
 ## CLI 参考
 
 **sshrelay-server**
 
 | 参数                               | 默认             | 说明                                          |
 | -------------------------------- | -------------- | ------------------------------------------- |
-| `--control-addr`                 | `0.0.0.0:7000` | 全部 agent 共用的接入地址                            |
+| `--control-addr`                 | `0.0.0.0:7000` | 全部 agent 共用的接入地址（原生 WSS 推荐 `0.0.0.0:443`） |
+| `--control-transport <tcp\|ws>`  | `tcp`          | 传输模式：`tcp`（默认）或 `ws`（WebSocket / 原生 WSS）；env `SSHRELAY_CONTROL_TRANSPORT` |
+| `--ws-path`                      | `/ws`          | 仅 `ws` 模式生效，校验升级路径（不匹配返回 404）；env `SSHRELAY_WS_PATH` |
+| `--tls-cert` / `--tls-key`       | 无              | 可选 PEM 证书链与私钥，成对启用原生 `wss://`；env `SSHRELAY_TLS_CERT` / `SSHRELAY_TLS_KEY` |
+| `--ws-ping-interval`             | `30`           | WS 协议层保活 Ping 间隔秒数（`0` 禁用），防代理/CDN 空闲断连 |
 | `--route <[绑定地址:]端口>=<name>`     | 必填，可重复         | 路由表；端口须在 visitor 范围内（端口 0 为测试豁免）；绑定地址冲突启动报错 |
 | `--visitor-ports <MIN-MAX>`      | `12000-12100`  | visitor 端口范围（含端点）                           |
 | `--token` / env `SSHRELAY_TOKEN` | 必填             | 预共享密钥（推荐 env，避免进 shell 历史/ps）               |
@@ -126,9 +179,13 @@ Host office-a
 | 参数                                 | 默认             | 说明                                    |
 | ---------------------------------- | -------------- | ------------------------------------- |
 | `--name` / env `SSHRELAY_NAME`     | 必填             | 本机标识，群内唯一，`[A-Za-z0-9._-]{1,64}`      |
-| `--server` / env `SSHRELAY_SERVER` | 必填             | VPS control 地址（host:port，重连时重新解析 DNS） |
+| `--server` / env `SSHRELAY_SERVER` | 必填             | VPS control 地址：`host:port`、`tcp://...`、`ws://...` 或 `wss://...` |
 | `--token` / env `SSHRELAY_TOKEN`   | 必填             | 与 server 一致                           |
 | `--local`                          | `127.0.0.1:22` | 本机 sshd 地址                            |
+| `--proxy` / env `SSHRELAY_PROXY`   | 自动探测           | HTTP `CONNECT` 代理（支持 Basic 认证）；`ws://`/`wss://` 下自动读取 `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` |
+| `--no-proxy`                       | `false`        | 忽略系统代理环境变量，强制直连                       |
+| `--ca-cert` / env `SSHRELAY_CA_CERT` | 无            | 附加 PEM 根证书（自签 VPS IP 证书或企业 CA）          |
+| `--ws-ping-interval`               | `30`           | WS 协议层保活 Ping 间隔秒数（`0` 禁用）             |
 
 日志级别：`RUST_LOG=debug`（默认 info）。
 
@@ -143,7 +200,7 @@ Host office-a
 ## 开发
 
 ```bash
-cargo test                          # 5 单元 + 10 集成（进程内真实 TCP，含多 A 路由/跨机拒绝/重连）
+cargo test                          # 9 单元 + 14 集成（涵盖 TCP + WS + 原生 WSS IP SAN + HTTP CONNECT 代理）
 cargo clippy --all-targets -- -D warnings
 cargo fmt
 ```

@@ -17,3 +17,4 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub mod agent;
 pub mod proto;
 pub mod server;
+pub mod transport;

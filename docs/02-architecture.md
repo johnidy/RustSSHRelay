@@ -2,10 +2,10 @@
 
 | 项目   | 内容                                                       |
 | ---- | -------------------------------------------------------- |
-| 版本   | v1.2                                                     |
-| 日期   | 2026-12-12                                               |
-| 状态   | 待评审                                                      |
-| 变更   | v1.2：visitor 端口范围默认 12000–12100（可配置、启动校验）；v1.1：多 A 注册与端口路由（§3.4）                      |
+| 版本   | v1.3                                                     |
+| 日期   | 2026-12-15                                               |
+| 状态   | 已实现                                                      |
+| 变更   | v1.3：新增 `wss://`（WebSocket over TLS，支持无域名 IP SAN 自签证书）+ `HTTPS_PROXY`（HTTP `CONNECT`）传输层（§3.5）；v1.2：visitor 端口范围默认 12000–12100；v1.1：多 A 注册与端口路由（§3.4） |
 | 关联文档 | [需求文档](01-requirements.md)、[详细设计](03-detailed-design.md) |
 
 ## 1. 需求回顾
@@ -74,6 +74,18 @@ VPS 被攻破的最坏影响是**拒绝服务**（断开隧道），无法窃听
   - 单端口 + 用户名前缀路由：需解析 SSH 协议或约定改写用户名，破坏透明性与 E2E 语义，弃。
   - agent 动态申请端口（frp 式）：需端口池/冲突/权限管理，复杂度不匹配 v1 规模，留 v2。
 - **路由变更需重启 server**：所有 control 连接短暂中断，各 agent 指数退避自动重连（秒级恢复）；已建立的 SSH 会话随进程重启断开（SSH 本身无会话迁移）。
+
+### 3.5 传输层扩展（`wss://` + `HTTPS_PROXY`，无域名兼容）
+
+当 A 端位于仅放行网页流量的受限内网（封锁 7000 端口、对 443 做 TLS/HTTP 协议检测、或强制经 HTTP 代理出网）时，A ↔ VPS 的控制/工作链路可切换为 **WebSocket over TLS（`wss://`）+ 可选 HTTP `CONNECT` 代理**，而 **B ↔ VPS 的 visitor 端口保持裸 TCP 不变**（B 端依然零额外软件）：
+
+- **传输层正交抽象（`src/transport.rs`）**：将连接抽象为统一的 `RelayStream`（实现 `AsyncRead + AsyncWrite`），上层 `proto` 帧协议、多 A 注册、路由配对、心跳与 `copy_bidirectional` 全部零修改复用。
+- **VPS 侧两种 TLS 形态**：
+  1. **内建原生 TLS 直出 `wss://`（无域名场景首选）**：`sshrelay-server` 绑定 `0.0.0.0:443`，加载 `deploy/gen-ip-cert.sh` 生成的私有 CA + 带 `SAN = IP:<VPS_IP>` 的服务端证书（无需域名、无需装 Nginx/Caddy）；A 端通过 `--ca-cert ca.pem` 校验证书签名与 IP SAN（RFC 6066，裸 IP 连接不发无效 SNI）。
+  2. **明文 `ws://` + Nginx/Caddy 反代（共用 443 场景）**：`sshrelay-server` 监听 `127.0.0.1:7000 --control-transport ws`，由反代在 443 终结 TLS 并将特定 `--ws-path` 转发给 server；非指定路径返回 `404 Not Found`。
+- **A 端代理与保活**：
+  - 按 `--proxy` / `SSHRELAY_PROXY` → `HTTPS_PROXY`/`HTTP_PROXY`（受 `NO_PROXY` 与 `--no-proxy` 控制）自动决定是否走 HTTP `CONNECT` 隧道（支持无认证与 Basic 认证），且将目标主机原样发给代理做远端 DNS 解析。
+  - WS 适配器默认每 30s 发 WS 协议层 `Ping` 帧（对 SSH 密文完全透明），防止 Nginx/CDN/企业代理空闲超时掐断空闲 SSH work 连接；使用 0 字节 `Binary` 帧传递半关闭（half-close）信号，完整保留 TCP 语义。
 
 ## 4. 关键流程
 
@@ -190,36 +202,42 @@ B(ssh客户端)            server                      agent(home-a)        A1:s
 RustSSHRelay/
 ├── Cargo.toml                  # 单 crate：rustsshrelay，MIT，edition 2021
 ├── src/
-│   ├── lib.rs                  # pub mod proto / server / agent
+│   ├── lib.rs                  # pub mod proto / server / agent / transport
 │   ├── proto.rs                # Message + framed 读写 + name 校验 + 单元测试
+│   ├── transport.rs            # TCP/WS/WSS/HTTP CONNECT 代理 + WsByteStream + 单元测试
 │   ├── server.rs               # bind/serve（多路由）、登录、配对、转发、清理
 │   ├── agent.rs                # 重连循环、心跳、work 处理
 │   └── bin/
-│       ├── sshrelay-server.rs  # clap CLI（--route 可重复）→ server
-│       └── sshrelay-agent.rs   # clap CLI（--name）→ agent
-├── tests/relay.rs              # 进程内集成测试（echo server 穿过中继，含多 A 路由）
+│       ├── sshrelay-server.rs  # clap CLI（--route 可重复 / --control-transport / --tls-*）→ server
+│       └── sshrelay-agent.rs   # clap CLI（--name / --server URL / --proxy / --ca-cert）→ agent
+├── tests/relay.rs              # 进程内集成测试（TCP + WS + 原生 WSS IP SAN + HTTP CONNECT 代理）
 ├── deploy/
+│   ├── gen-ip-cert.sh          # 无域名自签 Root CA + SAN IP 证书生成脚本
 │   ├── sshrelay-server.service
 │   ├── sshrelay-agent.service
 │   └── token.env.example
 ├── docs/                       # 本文档目录
-└── README.md                   # 架构图、快速开始、部署、安全说明
+└── README.md                   # 架构图、快速开始、部署（含 WSS/代理）、安全说明
 ```
 
-模块依赖：`bin → {server, agent} → proto`；`server` 与 `agent` 互不依赖，可独立测试。
+模块依赖：`bin → {server, agent} → {proto, transport}`；`server` 与 `agent` 互不依赖，可独立测试。
 
 ## 10. 技术选型
 
 | crate                                                    | 用途                                      | 选择理由                          |
 | -------------------------------------------------------- | --------------------------------------- | ----------------------------- |
 | tokio（rt-multi-thread, net, io-util, time, sync, macros） | 异步运行时、TCP、copy_bidirectional、超时、JoinSet | Rust 异步事实标准                   |
+| tokio-tungstenite + futures-util + bytes                 | WebSocket 握手与 `WsByteStream` 零拷贝字节流适配   | 轻量异步 WS 栈，不引入 hyper/reqwest 全家桶 |
+| tokio-rustls + rustls（ring）+ rustls-pki-types + rustls-native-certs + webpki-roots | TLS 1.2/1.3 服务端与客户端（原生 SAN IP 校验 + 系统/内置/自定义 CA） | 纯 Rust 栈无 OpenSSL 依赖，跨平台构建轻便 |
+| url + base64 + percent-encoding                          | 解析 `ws://`/`wss://` 与代理 URL、Basic 鉴权编码  | 精准处理 IPv6 括号与密码 URL 编码        |
 | serde + serde_json                                       | 控制消息序列化                                 | 成熟；JSON 便于抓包调试，控制面流量极小无需二进制编码 |
 | clap（derive, env）                                        | CLI + 环境变量（--route 可重复、--name env 注入）   | 事实标准；env 特性满足 token 注入        |
 | anyhow / thiserror                                       | 运行时错误 / 协议层类型化错误                        | 惯用组合                          |
 | tracing + tracing-subscriber（env-filter）                 | 结构化日志、RUST_LOG                          | 惯用组合                          |
 | rand                                                     | 重连抖动                                    | 避免惊群式同步重试                     |
+| rcgen（dev-only）                                          | 集成测试期动态生成 CA 与 IP SAN 证书                | 测试私钥不进仓库                      |
 
-**不引入** yamux/多路复用库（work-conn 模型已覆盖需求）、TLS 库（SSH 已端到端加密）、uuid（AtomicU64 会话号足够）、toml（路由用可重复 CLI 参数表达，无需配置文件解析）。
+**不引入** yamux/多路复用库（work-conn 模型已覆盖需求且保证存量会话与 control 解耦）、reqwest/hyper（HTTP `CONNECT` 握手仅 ~80 行可控代码）、openssl（避免系统动态库依赖）、uuid、toml。
 
 ## 11. 可扩展性（v2 展望，v1 不实现）
 
@@ -233,7 +251,7 @@ RustSSHRelay/
 | 风险                 | 影响              | 缓解                                               |
 | ------------------ | --------------- | ------------------------------------------------ |
 | VPS 带宽/延迟成为瓶颈      | SSH 交互卡顿        | 选低延迟 VPS；转发面零解析开销；文档说明流量路径                       |
-| A 侧出网限制 7000 端口    | 无法注册            | control 端口可配置（如改 443 伪装常规出网）；文档说明                |
+| A 侧出网限制 7000 端口 / 强制 HTTP 代理 | 无法注册            | 切换 `--control-transport ws` + 443 原生 `wss://`（无域名用 `deploy/gen-ip-cert.sh` 自签 IP 证书 + `--ca-cert`）并配 `HTTPS_PROXY` |
 | 路由端口被扫描爆破          | 对应 A 的 sshd 承压  | 密钥登录 + fail2ban（可覆盖 12000–12100 整段）；不常用 A 的路由可绑内网地址             |
 | 共享 token 下某台 A 被入侵 | 可冒充他名注册（DoS/钓鱼） | host key 校验使冒充可被 B 发现；入侵响应=全群换 token；v2 独立 token |
 | 路由变更需重启 server     | 全部隧道秒级中断        | agent 自动重连；文档建议低峰期操作；v2 热更新                      |

@@ -2,10 +2,10 @@
 
 | 项目   | 内容                                                              |
 | ---- | --------------------------------------------------------------- |
-| 版本   | v1.2                                                            |
-| 日期   | 2026-12-12                                                      |
-| 状态   | 待评审                                                             |
-| 变更   | v1.2：visitor 端口范围默认 12000–12100（--visitor-ports、启动校验）；v1.1：多 A 注册与路由 |
+| 版本   | v1.3                                                            |
+| 日期   | 2026-12-15                                                      |
+| 状态   | 已实现                                                             |
+| 变更   | v1.3：新增传输层 `src/transport.rs`（`wss://`/`ws://`、HTTP `CONNECT` 代理、无域名 IP SAN 证书与半关闭/Ping 保活）；v1.2：visitor 端口范围默认 12000–12100；v1.1：多 A 注册与路由 |
 | 关联文档 | [需求文档](01-requirements.md)、[总体方案设计](02-architecture.md)         |
 
 ## 1. 协议详细设计
@@ -310,27 +310,58 @@ token/name 错误（LoginErr）同样进入退避重试（运维可能随时修�
    debug!(name, sid, up, down, "session closed")
 ```
 
+## 4.5 传输层详细设计（`src/transport.rs`）
+
+### 4.5.1 统一流抽象 `RelayStream`
+- `RelayStream` 枚举包含 `Tcp(TcpStream)`、`Raw(BoxedIo)`（经代理隧道的裸 TCP）与 `Ws(Box<WsByteStream<BoxedIo>>)`，统一实现 `AsyncRead + AsyncWrite + Unpin + Send`。
+- server 与 agent 在 control 连接上统一使用 `tokio::io::split(stream)` 做读写分离；work 连接直接传入 `tokio::io::copy_bidirectional`。
+
+### 4.5.2 Agent 四段正交拨号流水线（`AgentConnector`）
+在 `agent::run` 启动时一次性构造 `AgentConnector`（解析 endpoint/proxy、仅加载一次系统+内置+自定义 CA 根证书；配置错误启动即失败）：
+1. **代理决策与 TCP 建连**：优先级 `--proxy`/`SSHRELAY_PROXY` > `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`（仅 `ws://`/`wss://` 自动探测且遵守 `NO_PROXY`/`no_proxy` 含域名后缀与 IP CIDR）> 直连；`--no-proxy` 强制直连。
+2. **HTTP `CONNECT` 隧道**：连接代理（支持 `http://` 与 `https://` 代理），直接发送目标 `host:port`（域名不本地解析，交由代理做远端 DNS；IPv6 自动加方括号），可选附带 `Proxy-Authorization: Basic ...`（URL 解码后 Base64，日志脱敏）。逐字节读取响应头至 `\r\n\r\n`（上限 16 KiB，绝不预读后续 TLS 字节）；`200` 通过，`407`/`403` 返回明确诊断错误。
+3. **TLS 握手（`wss://`）**：`tokio-rustls` + `ring` 后端；根证书合并 `webpki-roots` + `rustls-native-certs` + 可选 `--ca-cert` PEM；ALPN 强制设为 `["http/1.1"]`（防止协商 `h2` 破坏 HTTP/1.1 WebSocket Upgrade）；按 `url::Host` 构造 `ServerName::DnsName` 或 `ServerName::IpAddress`（裸 IP 时按 RFC 6066 不发 SNI，严格校验服务端证书 `SAN: IP`）。
+4. **WebSocket Upgrade**：`client_async_with_config`（`max_message_size = 1 MiB`、`max_frame_size = 256 KiB`），包装为 `WsByteStream`。全连接过程受 `HANDSHAKE_TIMEOUT = 10s` 约束。
+
+### 4.5.3 Server 接收流水线（`ControlAcceptor`）
+- `Server::bind` 时一次性校验 `--ws-path`（须以 `/` 开头）并解析可选 `--tls-cert`/`--tls-key` 构造 `TlsAcceptor`（ALPN 同设 `["http/1.1"]`）。
+- 每条接入控制端口的 TCP 连接，将「TLS 握手 + WS Upgrade（校验精确路径，不匹配返回 HTTP `404 Not Found`，提取 `X-Forwarded-For`/`X-Real-IP` 供日志）+ 读取首帧 JSON」整体包裹在 `HANDSHAKE_TIMEOUT = 10s` 内，防慢速连接耗尽资源。
+
+### 4.5.4 `WsByteStream` 字节流适配细节
+- **写切分**：`poll_write` 将字节封装为 `Message::Binary`（单帧上限 `32 KiB`）并尝试立即 flush，避免 SSH 交互按键滞留缓冲。
+- **半关闭保真**：`poll_shutdown` 发送 **0 字节 `Message::Binary`** 作为写侧 EOF 信号而不破坏反向通道；收到对端 0 字节 `Binary` 或 `Message::Close` 均返回 EOF（0 字节）；仅当双方均 EOF 时发送 WS `Close` 帧。
+- **传输层保活**：在 `poll_read` 中单任务驱动周期 `Message::Ping`（默认 30s，`--ws-ping-interval 0` 可关）并及时 flush 收到 `Ping` 后自动排队的 `Pong`，防止 Nginx/CDN/企业代理空闲超时掐断空闲 SSH work 会话。
+
 ## 5. CLI 与配置
 
 ### 5.1 `sshrelay-server`
 
-| 参数                            | 默认             | env              | 说明                                                               |
-| ----------------------------- | -------------- | ---------------- | ---------------------------------------------------------------- |
-| `--control-addr <SocketAddr>` | `0.0.0.0:7000` | —                | 全部 agent 共用的接入端口                                                 |
-| `--visitor-ports <MIN-MAX>`   | `12000-12100`  | —                | visitor 端口范围（含端点，1≤MIN≤MAX≤65535）；路由端口须在范围内（端口 0 豁免） |
-| `--route <[绑定地址:]端口>=<name>`  | 必填，**可重复**     | —                | 路由表，至少一条；如 `--route 12000=home-a --route 127.0.0.1:12001=office-a` |
-| `--token <String>`            | 必填             | `SSHRELAY_TOKEN` | 预共享密钥（help 中隐藏 env 值）                                            |
+| 参数                            | 默认             | env                         | 说明                                                               |
+| ----------------------------- | -------------- | --------------------------- | ---------------------------------------------------------------- |
+| `--control-addr <SocketAddr>` | `0.0.0.0:7000` | —                           | 全部 agent 共用的接入端口（原生 WSS 推荐 `0.0.0.0:443`）                       |
+| `--control-transport <tcp\|ws>` | `tcp`          | `SSHRELAY_CONTROL_TRANSPORT` | 控制端口传输协议：`tcp`（原裸 TCP）或 `ws`（WebSocket / 原生 WSS）                 |
+| `--ws-path <PATH>`            | `/ws`          | `SSHRELAY_WS_PATH`          | 仅 `ws` 模式生效，精确匹配 HTTP Upgrade 路径，不匹配返回 404                          |
+| `--tls-cert <PATH>`           | 无              | `SSHRELAY_TLS_CERT`         | 可选 PEM 证书链（与 `--tls-key` 成对，开启原生 `wss://`）                         |
+| `--tls-key <PATH>`            | 无              | `SSHRELAY_TLS_KEY`          | 可选 PEM 私钥                                                        |
+| `--ws-ping-interval <SECS>`   | `30`           | —                           | WS 协议层 Ping 保活间隔（秒，0 禁用）                                         |
+| `--visitor-ports <MIN-MAX>`   | `12000-12100`  | —                           | visitor 端口范围（含端点，1≤MIN≤MAX≤65535）；路由端口须在范围内（端口 0 豁免） |
+| `--route <[绑定地址:]端口>=<name>`  | 必填，**可重复**     | —                           | 路由表，至少一条；如 `--route 12000=home-a --route 127.0.0.1:12001=office-a` |
+| `--token <String>`            | 必填             | `SSHRELAY_TOKEN`            | 预共享密钥（help 中隐藏 env 值）                                            |
 
-启动校验：routes 非空、name 合法、端口在范围内（端口 0 豁免）、绑定地址端口不重复；任一失败 → 打印明确错误退出（非零码）。
+启动校验：routes 非空、name 合法、端口在范围内（端口 0 豁免）、绑定地址端口不重复、`--tls-cert/--tls-key` 成对且仅用于 `ws` 模式、`--ws-path` 以 `/` 开头；任一失败 → 打印明确错误退出（非零码）。
 
 ### 5.2 `sshrelay-agent`
 
-| 参数                     | 默认             | env               | 说明                                 |
-| ---------------------- | -------------- | ----------------- | ---------------------------------- |
-| `--name <String>`      | 必填             | `SSHRELAY_NAME`   | 本机标识，机器群内唯一，`[A-Za-z0-9._-]{1,64}` |
-| `--server <host:port>` | 必填             | `SSHRELAY_SERVER` | VPS control 地址                     |
-| `--token <String>`     | 必填             | `SSHRELAY_TOKEN`  | 与 server 一致                        |
-| `--local <host:port>`  | `127.0.0.1:22` | —                 | 本机 sshd 地址                         |
+| 参数                     | 默认             | env                                    | 说明                                               |
+| ---------------------- | -------------- | -------------------------------------- | ------------------------------------------------ |
+| `--name <String>`      | 必填             | `SSHRELAY_NAME`                        | 本机标识，机器群内唯一，`[A-Za-z0-9._-]{1,64}`               |
+| `--server <ENDPOINT>`  | 必填             | `SSHRELAY_SERVER`                      | 支持 `host:port`、`tcp://...`、`ws://...`、`wss://...` |
+| `--token <String>`     | 必填             | `SSHRELAY_TOKEN`                       | 与 server 一致                                      |
+| `--local <host:port>`  | `127.0.0.1:22` | —                                      | 本机 sshd 地址                                       |
+| `--proxy <URL>`        | 自动探测           | `SSHRELAY_PROXY` / `HTTPS_PROXY` 等     | HTTP `CONNECT` 代理（支持 `http://[user:pass@]h:p`）   |
+| `--no-proxy`           | `false`        | —                                      | 忽略环境中的系统代理配置，强制直连                                |
+| `--ca-cert <PATH>`     | 无              | `SSHRELAY_CA_CERT`                     | 附加 PEM 根证书（自签 VPS IP 证书或企业 CA）                    |
+| `--ws-ping-interval <SECS>` | `30`      | —                                      | WS 协议层 Ping 保活间隔（秒，0 禁用）                         |
 
 ### 5.3 日志初始化
 
@@ -382,6 +413,10 @@ token/name 错误（LoginErr）同样进入退避重试（运维可能随时修�
 | multi_agent_routing            | FR-12：双 echo（不同 marker）+ 双 agent（a1/a2）+ 双路由；各端口回显各自 marker；a1 掉线后 a2 路由仍正常（故障隔离）                                                                                                      |
 | cross_agent_work_rejected      | FR-13：lazy_agent(a1) 在线，visitor 连入 route1 → pending sid=1；测试冒充 a2 发 `Work{name:a2,sid:1}` → 收 `WorkErr(session belongs to another agent)`；随后以 a1 身份发 Work → WorkOk 且回显正常（pending 未被破坏） |
 | replacement_closes_old_control | FR-08：lazy_agent(a1) 连接①在线，再建同名连接②登录 → 连接①读到 EOF；另一 name 的 lazy_agent(a2) 连接不受影响                                                                                                       |
+| ws_multi_agent_routing_and_large_payload | FR-14：明文 `ws://` 下双 A 路由、1MiB 大流量（伴随高频 WS Ping 保活）、单机掉线故障隔离 |
+| wss_native_tls_ip_san_end_to_end | FR-14：原生 `wss://127.0.0.1` + 自签 IP SAN 证书；无 CA 时 TLS 拒连，带 `--ca-cert` 通过并验证 TCP 半关闭保真 |
+| wss_through_http_connect_proxy | FR-15：模拟 HTTP `CONNECT` 代理（无认证、Basic 认证 + URL 编码密码、`407` 缺凭据、`403` 拒绝）全链路穿过 `wss://` |
+| ws_wrong_path_returns_404_and_invalid_ws_config_rejected | FR-14：非法 `--ws-path` 启动报错；错误 HTTP Upgrade 路径返回 `HTTP/1.1 404` |
 
 ### 7.3 手动冒烟（本机，sshd 已在 22 运行）
 

@@ -2,10 +2,10 @@
 
 | 项目   | 内容                                                         |
 | ---- | ---------------------------------------------------------- |
-| 版本   | v1.2                                                       |
-| 日期   | 2026-12-12                                                 |
-| 状态   | 待评审                                                        |
-| 变更   | v1.2：visitor 端口范围默认 12000–12100（可配置、启动校验）；v1.1：多 A 注册与路由（FR-12/FR-13）                    |
+| 版本   | v1.3                                                       |
+| 日期   | 2026-12-15                                                 |
+| 状态   | 已实现                                                        |
+| 变更   | v1.3：新增 `wss://`（WebSocket over TLS，支持无域名自签 IP 证书）与 `HTTPS_PROXY`（HTTP `CONNECT`）传输模式（FR-14/FR-15）；v1.2：visitor 端口范围默认 12000–12100（可配置、启动校验）；v1.1：多 A 注册与路由（FR-12/FR-13） |
 | 关联文档 | [总体方案设计](02-architecture.md)、[详细设计](03-detailed-design.md) |
 
 ## 1. 背景
@@ -30,7 +30,8 @@
 4. 断线**自动重连**：网络抖动、VPS 重启、agent 重启后隧道自动恢复，无需人工干预。
 5. 支持**多台 B 并发**会话。
 6. 支持**多台 A 注册与路由**：每台 A 以唯一 name 注册，B 通过不同 visitor 端口精确路由到目标 A；各 A 的注册/断线/重连互不影响。
-7. 部署简单：A 与 VPS 均为 Ubuntu，用 systemd 常驻；提供完整部署文档（含新增 A 机器的操作步骤）。
+7. 部署简单：A 与 VPS 均为 Ubuntu，用 systemd 常驻；提供完整部署文档（含新增 A 机器与无域名 WSS 证书生成步骤）。
+8. 适应**受限网页出网环境**：当 A 端防火墙仅放行 80/443 或强制经 HTTP 代理上网时，支持 `wss://`（WebSocket over TLS）+ `HTTPS_PROXY`（HTTP `CONNECT`）穿透，且不强依赖域名（支持裸 VPS IP 自签 SAN IP 证书）。
 
 ### 2.2 非目标（v1 明确不做）
 
@@ -38,7 +39,7 @@
 - **agent 动态申请端口 / 路由热更新**：路由表为 server 启动时静态配置，变更需重启 server（agent 自动重连，秒级恢复）。
 - 任意 TCP/UDP 端口的通用代理产品化（转发面本身是通用 TCP，但 CLI/文档只面向 SSH 场景）。
 - Web 管理面板、流量统计报表。
-- 中继链路的额外 TLS 层（SSH 已端到端加密，收益低）。
+- 企业代理的 NTLM / Kerberos 认证与非 WebSocket HTTP 长轮询回退。
 - P2P 打洞直连（xtcp 类能力）。
 - Windows/macOS 版 agent 的服务化安装脚本（代码跨平台，v1 只交付 Linux 部署物料）。
 
@@ -70,6 +71,8 @@
 | FR-11 | 会话配对超时：visitor 挂起等待 work 连接最长 10s，超时关闭并清理                                                               | P0  | agent 失联时 visitor 不泄漏                |
 | FR-12 | 多台 A 注册与路由：server 维护 `name→agent` 注册表与静态路由表；多个 agent 同时在线，visitor 按端口精确路由；已建立会话不依赖 control 连接存续         | P0  | 双 agent 双路由集成测试：各端口落到各自 A；一台掉线不影响另一台 |
 | FR-13 | work 连接归属校验：`Work` 消息携带 name，server 校验其与 pending 会话的路由 name 一致；不一致拒绝且**不破坏原 pending 会话**                | P0  | 跨 name 的 work 被拒后，合法 agent 仍能完成配对    |
+| FR-14 | `ws://` / `wss://` 传输模式：server 控制端口支持 `--control-transport ws`（原生 `--tls-cert/--tls-key` 直出 `wss://` 或明文 `ws://` 供 Nginx/Caddy 反代，校验 `--ws-path` 不匹配返回 404）；agent 支持 `wss://` / `ws://` URL 与 `--ca-cert`（兼容无域名裸 VPS IP 的 SAN IP 自签证书），并支持 WS 协议层 Ping 保活防代理空闲断连；默认保留裸 TCP 向下兼容 | P0  | 自签 IP 证书 `wss://` 校验通过，未授信证书被拒；错误路径返回 404；WS 下半关闭与 1MiB 流量正常 |
+| FR-15 | HTTP `CONNECT` 代理穿透：agent 支持 `--proxy` / `SSHRELAY_PROXY` 及自动读取 `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY`（支持无认证与 Basic 认证，日志严格脱敏）；走代理时将目标主机名/IP 透传给代理避免内网无公网 DNS 问题 | P0  | 无认证与 Basic 认证代理下全链路打通；`407`/`403` 明确报错且进入重连退避；`NO_PROXY` 正确绕过 |
 
 ## 5. 非功能需求
 
@@ -83,9 +86,9 @@
 
 ## 6. 约束与假设
 
-1. 每台 A 可以**主动出网**访问 VPS 的 7000/tcp（无出方向白名单拦截）。
+1. 每台 A 可以**主动出网**访问 VPS 的控制端口（常规网络为 7000/tcp；受限网页网络可通过 443/tcp 直连或经 HTTP `CONNECT` 代理访问 `wss://`）。
 2. 各 A 的 sshd 正常运行且监听 127.0.0.1:22（或可配置的其他本地地址）。
-3. VPS 防火墙/云安全组放行 7000/tcp 与 **visitor 端口范围（默认 12000–12100，一次放行；新增路由无需变更）**。
+3. VPS 防火墙/云安全组放行控制端口（默认 7000/tcp 或 WSS 模式下的 443/tcp）与 **visitor 端口范围（默认 12000–12100，一次放行；新增路由无需变更）**。
 4. B 端有标准 OpenSSH 客户端（Windows 10 1809+ / macOS 自带）。
 5. 仅承载 TCP（SSH 即 TCP）；B 端认证由各 A 的 sshd 负责，中继不参与。
 6. **name 在机器群内唯一**，字符集 `[A-Za-z0-9._-]`，长度 1~64；由运维者规划分配。
@@ -94,7 +97,7 @@
 
 ## 7. 验收标准
 
-1. `cargo test` 全绿：协议单元测试 + 中继集成测试（正常回显、并发、大流量、错误 token、无 agent、重连、**多 A 路由**、**跨 A work 拒绝**、同名顶替、**端口范围校验**）。
+1. `cargo test` 全绿：协议与传输层单元测试（9 个）+ 中继集成测试（14 个：涵盖 TCP 与 `ws://`/`wss://`、无域名 SAN IP 证书校验/拒绝、HTTP `CONNECT` 代理无认证/Basic/`407`/`403`、404 路径拦截、半关闭、多 A 路由、并发、1MiB 大流量、重连、同名顶替、端口范围校验）。
 2. `cargo fmt --check`、`cargo clippy -- -D warnings` 通过。
 3. 本地真实 SSH 冒烟：本机运行 server（路由 `12000=local`）+ agent（name=local，指向本机 sshd:22），`ssh -p 12000 <user>@127.0.0.1` 可达本机 sshd；`ssh-keyscan` 对比 12000 与 22 端口 host key 一致（证明端到端落到真实 sshd）。
 4. 杀掉某台 agent 进程后重启，该隧道自动恢复，无需操作 server，其他 A 不受影响。

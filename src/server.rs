@@ -18,6 +18,7 @@ use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 use crate::proto::{read_msg, valid_name, write_msg, Message};
+use crate::transport::{ControlAcceptor, RelayStream, ServerControlTransport};
 
 /// Timeout for the first frame on a control-port connection and for
 /// LoginOk/WorkOk replies.
@@ -46,6 +47,8 @@ pub struct ServerConfig {
     pub routes: Vec<Route>,
     /// Inclusive allowed visitor port range, default (12000, 12100).
     pub visitor_ports: (u16, u16),
+    /// Control-port transport (default: raw TCP).
+    pub control_transport: ServerControlTransport,
 }
 
 pub struct Server {
@@ -56,6 +59,7 @@ pub struct Server {
 
 struct State {
     token: String,
+    acceptor: ControlAcceptor,
     next_session: AtomicU64,
     generation: AtomicU64,
     /// name -> (login generation, handle)
@@ -106,6 +110,8 @@ impl Server {
             }
         }
 
+        let acceptor = ControlAcceptor::build(&cfg.control_transport)?;
+
         let control_listener = TcpListener::bind(cfg.control_addr)
             .await
             .with_context(|| format!("bind control address {}", cfg.control_addr))?;
@@ -119,6 +125,7 @@ impl Server {
 
         let state = Arc::new(State {
             token: cfg.token,
+            acceptor,
             next_session: AtomicU64::new(1),
             generation: AtomicU64::new(1),
             agents: Mutex::new(HashMap::new()),
@@ -133,6 +140,10 @@ impl Server {
 
     pub fn control_addr(&self) -> SocketAddr {
         self.control_listener.local_addr().expect("bound listener")
+    }
+
+    pub fn control_transport_desc(&self) -> String {
+        self.state.acceptor.describe()
     }
 
     /// (agent name, actual visitor address) for every route, in config order.
@@ -189,35 +200,51 @@ async fn accept_loop(listener: TcpListener, state: Arc<State>, route_name: Optio
     }
 }
 
-/// First frame on the control port decides the connection kind:
-/// `Login` (agent control connection) or `Work` (per-session work connection).
-async fn handle_control_conn(mut stream: TcpStream, state: Arc<State>) {
-    let first = match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_msg(&mut stream)).await {
-        Ok(Ok(m)) => m,
-        Ok(Err(e)) => {
-            debug!(error = %e, "control handshake read failed");
-            return;
-        }
-        Err(_) => {
-            debug!("control handshake timeout");
-            return;
-        }
+/// Upgrade the connection (TLS/WebSocket if configured) and read the first
+/// frame on the control port to decide its kind: `Login` (agent control
+/// connection) or `Work` (per-session work connection).
+async fn handle_control_conn(stream: TcpStream, state: Arc<State>) {
+    let peer = stream.peer_addr().ok();
+    let handshake = async {
+        let (mut stream, forwarded_for) = state.acceptor.accept(stream).await?;
+        let first = read_msg(&mut stream).await?;
+        Ok::<_, anyhow::Error>((stream, forwarded_for, first))
     };
+    let (stream, forwarded_for, first) =
+        match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => {
+                debug!(?peer, error = %e, "control handshake failed");
+                return;
+            }
+            Err(_) => {
+                debug!(?peer, "control handshake timeout");
+                return;
+            }
+        };
     match first {
-        Message::Login { name, token } => handle_login(stream, name, token, state).await,
+        Message::Login { name, token } => {
+            handle_login(stream, peer, forwarded_for, name, token, state).await
+        }
         Message::Work {
             name,
             token,
             session_id,
         } => handle_work(stream, name, token, session_id, state).await,
-        other => debug!(msg = ?other, "unexpected first message on control port"),
+        other => debug!(?peer, msg = ?other, "unexpected first message on control port"),
     }
 }
 
-async fn handle_login(stream: TcpStream, name: String, token: String, state: Arc<State>) {
-    let peer = stream.peer_addr().ok();
+async fn handle_login(
+    stream: RelayStream,
+    peer: Option<SocketAddr>,
+    forwarded_for: Option<String>,
+    name: String,
+    token: String,
+    state: Arc<State>,
+) {
     if token != state.token {
-        warn!(?peer, agent = %name, "login rejected: invalid token");
+        warn!(?peer, ?forwarded_for, agent = %name, "login rejected: invalid token");
         let mut stream = stream;
         let _ = write_msg(
             &mut stream,
@@ -229,7 +256,7 @@ async fn handle_login(stream: TcpStream, name: String, token: String, state: Arc
         return;
     }
     if !valid_name(&name) {
-        warn!(?peer, agent = %name, "login rejected: invalid name");
+        warn!(?peer, ?forwarded_for, agent = %name, "login rejected: invalid name");
         let mut stream = stream;
         let _ = write_msg(
             &mut stream,
@@ -241,13 +268,12 @@ async fn handle_login(stream: TcpStream, name: String, token: String, state: Arc
         return;
     }
 
-    let (mut rd, wr) = stream.into_split();
+    let (mut rd, mut wr) = tokio::io::split(stream);
     let (tx, mut rx) = mpsc::channel::<Message>(64);
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
     // Dedicated writer task: serializes Pong replies and NewWork pushes.
     tokio::spawn(async move {
-        let mut wr = wr;
         loop {
             tokio::select! {
                 changed = shutdown_rx.changed() => {
@@ -285,7 +311,7 @@ async fn handle_login(stream: TcpStream, name: String, token: String, state: Arc
         cleanup_agent(&state, &name, gen).await;
         return;
     }
-    info!(agent = %name, ?peer, gen, "agent logged in");
+    info!(agent = %name, ?peer, ?forwarded_for, gen, "agent logged in");
 
     let mut shutdown_rx2 = shutdown_tx.subscribe();
     loop {
@@ -342,7 +368,7 @@ enum Pairing {
 }
 
 async fn handle_work(
-    mut stream: TcpStream,
+    mut stream: RelayStream,
     name: String,
     token: String,
     sid: u64,

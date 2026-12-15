@@ -1,0 +1,31 @@
+# RustSSHRelay WSS agent (machine A side, WebSocket over TLS + HTTP CONNECT proxy).
+# Same unit on every restricted machine A; per-machine values come from
+# /etc/sshrelay-wss/token.env. Coexists cleanly with classic sshrelay-agent.service.
+#
+# Install:
+#   sudo cp target/release/sshrelay-wss-agent /usr/local/bin/
+#   sudo mkdir -p /etc/sshrelay-wss
+#   # copy ca.pem (public CA cert only) from VPS to /etc/sshrelay-wss/ca.pem
+#   sudo cp deploy/token-wss.env.example /etc/sshrelay-wss/token.env
+#   sudo chmod 600 /etc/sshrelay-wss/token.env   # edit token/server/name/proxy
+#   sudo cp deploy/sshrelay-wss-agent.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now sshrelay-wss-agent
+[Unit]
+Description=RustSSHRelay WSS agent (machine A side)
+After=network-online.target ssh.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/sshrelay-wss/token.env
+ExecStart=/usr/local/bin/sshrelay-wss-agent --local 127.0.0.1:22
+Restart=always
+RestartSec=3
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

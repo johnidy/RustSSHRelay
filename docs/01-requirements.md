@@ -71,8 +71,8 @@
 | FR-11 | 会话配对超时：visitor 挂起等待 work 连接最长 10s，超时关闭并清理                                                               | P0  | agent 失联时 visitor 不泄漏                |
 | FR-12 | 多台 A 注册与路由：server 维护 `name→agent` 注册表与静态路由表；多个 agent 同时在线，visitor 按端口精确路由；已建立会话不依赖 control 连接存续         | P0  | 双 agent 双路由集成测试：各端口落到各自 A；一台掉线不影响另一台 |
 | FR-13 | work 连接归属校验：`Work` 消息携带 name，server 校验其与 pending 会话的路由 name 一致；不一致拒绝且**不破坏原 pending 会话**                | P0  | 跨 name 的 work 被拒后，合法 agent 仍能完成配对    |
-| FR-14 | `ws://` / `wss://` 传输模式：server 控制端口支持 `--control-transport ws`（原生 `--tls-cert/--tls-key` 直出 `wss://` 或明文 `ws://` 供 Nginx/Caddy 反代，校验 `--ws-path` 不匹配返回 404）；agent 支持 `wss://` / `ws://` URL 与 `--ca-cert`（兼容无域名裸 VPS IP 的 SAN IP 自签证书），并支持 WS 协议层 Ping 保活防代理空闲断连；默认保留裸 TCP 向下兼容 | P0  | 自签 IP 证书 `wss://` 校验通过，未授信证书被拒；错误路径返回 404；WS 下半关闭与 1MiB 流量正常 |
-| FR-15 | HTTP `CONNECT` 代理穿透：agent 支持 `--proxy` / `SSHRELAY_PROXY` 及自动读取 `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY`（支持无认证与 Basic 认证，日志严格脱敏）；走代理时将目标主机名/IP 透传给代理避免内网无公网 DNS 问题 | P0  | 无认证与 Basic 认证代理下全链路打通；`407`/`403` 明确报错且进入重连退避；`NO_PROXY` 正确绕过 |
+| FR-14 | 独立 WSS 套件与共存部署：新增独立二进制 `sshrelay-wss-server`（默认 0.0.0.0:443，支持原生 `--tls-cert/--tls-key` 直出 `wss://` 或明文 `ws://` 供反代，校验 `--ws-path` 不匹配返回 404）与 `sshrelay-wss-agent`（支持 `wss://`/`ws://` 与 `--ca-cert`，兼容无域名裸 VPS IP 的 SAN IP 自签证书，带 WS 协议层 Ping 保活）；配独立配置目录 `/etc/sshrelay-wss/` 与独立 systemd 单元，可与原 TCP 版 `sshrelay-server`（:7000）在同一 VPS 并行部署、互不干扰 | P0  | 自签 IP 证书 `wss://` 校验通过，未授信证书被拒；错误路径返回 404；WS 下半关闭与 1MiB 流量正常；双套件并行无端口/路径冲突 |
+| FR-15 | HTTP `CONNECT` 代理穿透：`sshrelay-wss-agent` 支持 `--proxy` / `SSHRELAY_PROXY` 及自动读取 `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY`（支持无认证与 Basic 认证，日志严格脱敏）；走代理时将目标主机名/IP 透传给代理避免内网无公网 DNS 问题 | P0  | 无认证与 Basic 认证代理下全链路打通；`407`/`403` 明确报错且进入重连退避；`NO_PROXY` 正确绕过 |
 
 ## 5. 非功能需求
 

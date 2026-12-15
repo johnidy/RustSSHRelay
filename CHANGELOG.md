@@ -8,11 +8,11 @@
 
 ### Added
 
-- 可插拔控制/工作传输层（`src/transport.rs`）：新增 `ws://` 与 `wss://`（WebSocket over TLS）传输模式，保留默认裸 TCP 向下兼容。
-- 无域名原生 `wss://` 支持：`sshrelay-server` 支持 `--control-transport ws`、`--ws-path`（非匹配路径返回 404）与可选 `--tls-cert/--tls-key`（配合 `deploy/gen-ip-cert.sh` 一键生成私有 CA 与 SAN IP 证书，systemd 通过 `LoadCredential` + `AmbientCapabilities=CAP_NET_BIND_SERVICE` 安全监听 443）；也支持明文 `ws://` 挂在 Nginx/Caddy 反代之后。
-- HTTP `CONNECT` 代理穿透：`sshrelay-agent` 支持 `--proxy` / `SSHRELAY_PROXY` 及自动读取 `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY`（支持无认证与 Basic 认证、凭据日志脱敏、由代理端执行远端 DNS 解析）和 `--ca-cert` / `--no-proxy`。
-- WebSocket 字节流保活与半关闭保真：新增周期性 WS 协议层 Ping（默认 30s，`--ws-ping-interval` 可配）防代理/CDN 空闲断连，并以 0 字节 Binary 帧完整保留 TCP 半关闭语义。
-- 测试与文档：新增 4 个传输层单测与 4 个端到端集成测试（明文 WS 多 A + 1MiB、原生 WSS IP SAN 证书校验/拒绝与半关闭、模拟 HTTP `CONNECT` 代理无认证/Basic/`407`/`403`、错误 WS 路径返回 404），同步更新设计文档至 v1.3 与 README。
+- 独立 WSS 套件（与原 TCP 版可同机并行部署）：新增 `sshrelay-wss-server`（默认 `:443`）与 `sshrelay-wss-agent`，配套独立配置目录 `/etc/sshrelay-wss/`、独立 systemd 单元（`deploy/sshrelay-wss-{server,agent}.service`）与独立环境模板（`deploy/token-wss.env.example`）；原 `sshrelay-server` / `sshrelay-agent`（`:7000` 裸 TCP）保持原样不受影响。
+- 可插拔控制/工作传输层（`src/transport.rs`）：支持原生 `wss://`（`--tls-cert/--tls-key` 配合 `deploy/gen-ip-cert.sh` 一键生成无域名私有 CA + SAN IP 证书，systemd 通过 `LoadCredential` + `AmbientCapabilities=CAP_NET_BIND_SERVICE` 安全监听 443）与明文 `ws://`（供 Nginx/Caddy 反代，非 `--ws-path` 返回 404）。
+- HTTP `CONNECT` 代理穿透：`sshrelay-wss-agent` 支持 `--proxy` / `SSHRELAY_PROXY` 及自动读取 `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY`（支持无认证与 Basic 认证、凭据日志脱敏、由代理端执行远端 DNS 解析）和 `--ca-cert` / `--no-proxy`。
+- WebSocket 字节流保活与半关闭保真：周期性 WS 协议层 Ping（默认 30s，`--ws-ping-interval` 可配）防代理/CDN 空闲断连，并以 0 字节 Binary 帧完整保留 TCP 半关闭语义。
+- 测试与文档：新增 4 个传输层单测与 4 个端到端集成测试，同步更新设计文档至 v1.3 与 README。
 
 ## [0.1.0] - 2026-12-12
 

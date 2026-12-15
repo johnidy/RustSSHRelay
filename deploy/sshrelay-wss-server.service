@@ -1,0 +1,42 @@
+# RustSSHRelay WSS server (VPS side, WebSocket over TLS mode).
+# Designed to coexist cleanly alongside classic `sshrelay-server.service` (:7000):
+#   - Binary:     /usr/local/bin/sshrelay-wss-server
+#   - Config dir: /etc/sshrelay-wss/ (token.env, server.pem, server.key)
+#   - Control:    0.0.0.0:443 (native wss://; no domain required)
+#   - Routes:     pick unused ports inside 12000-12100 (e.g. 12050+) that do not
+#                 overlap with sshrelay-server so no extra visitor firewall rules are needed
+#
+# Install:
+#   sudo cp target/release/sshrelay-wss-server /usr/local/bin/
+#   sudo mkdir -p /etc/sshrelay-wss
+#   sudo ./deploy/gen-ip-cert.sh <VPS_IP> /etc/sshrelay-wss
+#   sudo cp deploy/token-wss.env.example /etc/sshrelay-wss/token.env
+#   sudo chmod 600 /etc/sshrelay-wss/token.env   # edit SSHRELAY_TOKEN
+#   sudo cp deploy/sshrelay-wss-server.service /etc/systemd/system/
+#   # edit --route below (avoid ports already used by sshrelay-server!)
+#   sudo systemctl daemon-reload && sudo systemctl enable --now sshrelay-wss-server
+[Unit]
+Description=RustSSHRelay WSS server (VPS side, WebSocket over TLS)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/sshrelay-wss/token.env
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+# LoadCredential passes chmod-600 root-owned server.key safely to DynamicUser
+LoadCredential=tls_key:/etc/sshrelay-wss/server.key
+ExecStart=/usr/local/bin/sshrelay-wss-server --control-addr 0.0.0.0:443 --ws-path /ws --tls-cert /etc/sshrelay-wss/server.pem --tls-key ${CREDENTIALS_DIRECTORY}/tls_key --route 12050=office-wss
+# Alternative (plain ws:// behind Nginx/Caddy on 443): comment out AmbientCapabilities,
+# LoadCredential, and the ExecStart above, then uncomment:
+#ExecStart=/usr/local/bin/sshrelay-wss-server --control-addr 127.0.0.1:7443 --ws-path /ws --route 12050=office-wss
+Restart=always
+RestartSec=3
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

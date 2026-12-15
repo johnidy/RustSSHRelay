@@ -334,34 +334,57 @@ token/name 错误（LoginErr）同样进入退避重试（运维可能随时修�
 
 ## 5. CLI 与配置
 
-### 5.1 `sshrelay-server`
+仓库提供两套**互不冲突、可在同一 VPS 并行运行**的二进制：经典 TCP 版（`sshrelay-server` / `sshrelay-agent`）与 WebSocket over TLS 版（`sshrelay-wss-server` / `sshrelay-wss-agent`）。
 
-| 参数                            | 默认             | env                         | 说明                                                               |
-| ----------------------------- | -------------- | --------------------------- | ---------------------------------------------------------------- |
-| `--control-addr <SocketAddr>` | `0.0.0.0:7000` | —                           | 全部 agent 共用的接入端口（原生 WSS 推荐 `0.0.0.0:443`）                       |
-| `--control-transport <tcp\|ws>` | `tcp`          | `SSHRELAY_CONTROL_TRANSPORT` | 控制端口传输协议：`tcp`（原裸 TCP）或 `ws`（WebSocket / 原生 WSS）                 |
-| `--ws-path <PATH>`            | `/ws`          | `SSHRELAY_WS_PATH`          | 仅 `ws` 模式生效，精确匹配 HTTP Upgrade 路径，不匹配返回 404                          |
-| `--tls-cert <PATH>`           | 无              | `SSHRELAY_TLS_CERT`         | 可选 PEM 证书链（与 `--tls-key` 成对，开启原生 `wss://`）                         |
-| `--tls-key <PATH>`            | 无              | `SSHRELAY_TLS_KEY`          | 可选 PEM 私钥                                                        |
-| `--ws-ping-interval <SECS>`   | `30`           | —                           | WS 协议层 Ping 保活间隔（秒，0 禁用）                                         |
-| `--visitor-ports <MIN-MAX>`   | `12000-12100`  | —                           | visitor 端口范围（含端点，1≤MIN≤MAX≤65535）；路由端口须在范围内（端口 0 豁免） |
-| `--route <[绑定地址:]端口>=<name>`  | 必填，**可重复**     | —                           | 路由表，至少一条；如 `--route 12000=home-a --route 127.0.0.1:12001=office-a` |
-| `--token <String>`            | 必填             | `SSHRELAY_TOKEN`            | 预共享密钥（help 中隐藏 env 值）                                            |
+### 5.1 经典 TCP 套件：`sshrelay-server` / `sshrelay-agent`
 
-启动校验：routes 非空、name 合法、端口在范围内（端口 0 豁免）、绑定地址端口不重复、`--tls-cert/--tls-key` 成对且仅用于 `ws` 模式、`--ws-path` 以 `/` 开头；任一失败 → 打印明确错误退出（非零码）。
+**`sshrelay-server`**（默认监听 `0.0.0.0:7000`，配置目录 `/etc/sshrelay/`）：
 
-### 5.2 `sshrelay-agent`
+| 参数                            | 默认             | env              | 说明                                                               |
+| ----------------------------- | -------------- | ---------------- | ---------------------------------------------------------------- |
+| `--control-addr <SocketAddr>` | `0.0.0.0:7000` | —                | 全部 TCP agent 共用的接入端口                                             |
+| `--visitor-ports <MIN-MAX>`   | `12000-12100`  | —                | visitor 端口范围（含端点，1≤MIN≤MAX≤65535）；路由端口须在范围内（端口 0 豁免） |
+| `--route <[绑定地址:]端口>=<name>`  | 必填，**可重复**     | —                | 路由表，至少一条；如 `--route 12000=home-a --route 127.0.0.1:12001=office-a` |
+| `--token <String>`            | 必填             | `SSHRELAY_TOKEN` | 预共享密钥（help 中隐藏 env 值）                                            |
 
-| 参数                     | 默认             | env                                    | 说明                                               |
-| ---------------------- | -------------- | -------------------------------------- | ------------------------------------------------ |
-| `--name <String>`      | 必填             | `SSHRELAY_NAME`                        | 本机标识，机器群内唯一，`[A-Za-z0-9._-]{1,64}`               |
-| `--server <ENDPOINT>`  | 必填             | `SSHRELAY_SERVER`                      | 支持 `host:port`、`tcp://...`、`ws://...`、`wss://...` |
-| `--token <String>`     | 必填             | `SSHRELAY_TOKEN`                       | 与 server 一致                                      |
-| `--local <host:port>`  | `127.0.0.1:22` | —                                      | 本机 sshd 地址                                       |
-| `--proxy <URL>`        | 自动探测           | `SSHRELAY_PROXY` / `HTTPS_PROXY` 等     | HTTP `CONNECT` 代理（支持 `http://[user:pass@]h:p`）   |
-| `--no-proxy`           | `false`        | —                                      | 忽略环境中的系统代理配置，强制直连                                |
-| `--ca-cert <PATH>`     | 无              | `SSHRELAY_CA_CERT`                     | 附加 PEM 根证书（自签 VPS IP 证书或企业 CA）                    |
-| `--ws-ping-interval <SECS>` | `30`      | —                                      | WS 协议层 Ping 保活间隔（秒，0 禁用）                         |
+**`sshrelay-agent`**（配置目录 `/etc/sshrelay/`）：
+
+| 参数                     | 默认             | env               | 说明                                 |
+| ---------------------- | -------------- | ----------------- | ---------------------------------- |
+| `--name <String>`      | 必填             | `SSHRELAY_NAME`   | 本机标识，机器群内唯一，`[A-Za-z0-9._-]{1,64}` |
+| `--server <host:port>` | 必填             | `SSHRELAY_SERVER` | VPS TCP control 地址                 |
+| `--token <String>`     | 必填             | `SSHRELAY_TOKEN`  | 与 server 一致                        |
+| `--local <host:port>`  | `127.0.0.1:22` | —                 | 本机 sshd 地址                         |
+
+### 5.2 独立 WSS 套件：`sshrelay-wss-server` / `sshrelay-wss-agent`
+
+**`sshrelay-wss-server`**（默认监听 `0.0.0.0:443`，配置目录 `/etc/sshrelay-wss/`，与 `sshrelay-server` 并行部署时只需错开 `--route` 端口）：
+
+| 参数                            | 默认             | env                  | 说明                                                               |
+| ----------------------------- | -------------- | -------------------- | ---------------------------------------------------------------- |
+| `--control-addr <SocketAddr>` | `0.0.0.0:443`  | —                    | 全部 WSS agent 接入地址（反代明文 WS 时改为如 `127.0.0.1:7443`）               |
+| `--ws-path <PATH>`            | `/ws`          | `SSHRELAY_WS_PATH`   | 精确匹配 HTTP Upgrade 路径，不匹配返回 404                                    |
+| `--tls-cert <PATH>`           | 无              | `SSHRELAY_TLS_CERT`  | 可选 PEM 证书链（与 `--tls-key` 成对，提供即启用原生 `wss://`；不提供则明文 `ws://`）      |
+| `--tls-key <PATH>`            | 无              | `SSHRELAY_TLS_KEY`   | 可选 PEM 私钥（systemd 下推荐通过 `LoadCredential` 传递）                       |
+| `--ws-ping-interval <SECS>`   | `30`           | —                    | WS 协议层 Ping 保活间隔（秒，0 禁用）                                         |
+| `--visitor-ports <MIN-MAX>`   | `12000-12100`  | —                    | visitor 端口范围（与 TCP 版共享已放行段，路由端口错开即可）                             |
+| `--route <[绑定地址:]端口>=<name>`  | 必填，**可重复**     | —                    | 路由表，至少一条；如 `--route 12050=office-wss`（避开 TCP 版已用端口）               |
+| `--token <String>`            | 必填             | `SSHRELAY_TOKEN`     | WSS 套件独立预共享密钥（存于 `/etc/sshrelay-wss/token.env`）                    |
+
+启动校验：routes 非空、name 合法、端口在范围内（端口 0 豁免）、绑定地址端口不重复、`--tls-cert/--tls-key` 须成对、`--ws-path` 以 `/` 开头；任一失败 → 打印明确错误退出（非零码）。
+
+**`sshrelay-wss-agent`**（配置目录 `/etc/sshrelay-wss/`）：
+
+| 参数                          | 默认             | env                                | 说明                                               |
+| --------------------------- | -------------- | ---------------------------------- | ------------------------------------------------ |
+| `--name <String>`           | 必填             | `SSHRELAY_NAME`                    | 本机标识，机器群内唯一，`[A-Za-z0-9._-]{1,64}`               |
+| `--server <WS_URL>`         | 必填             | `SSHRELAY_SERVER`                  | 必填 `wss://...` 或 `ws://...` URL（支持裸 VPS IP）     |
+| `--token <String>`          | 必填             | `SSHRELAY_TOKEN`                   | 与 `sshrelay-wss-server` 一致                       |
+| `--local <host:port>`       | `127.0.0.1:22` | —                                  | 本机 sshd 地址                                       |
+| `--proxy <URL>`             | 自动探测           | `SSHRELAY_PROXY` / `HTTPS_PROXY` 等 | HTTP `CONNECT` 代理（支持 `http://[user:pass@]h:p`）   |
+| `--no-proxy`                | `false`        | —                                  | 忽略环境中的系统代理配置，强制直连                                |
+| `--ca-cert <PATH>`          | 无              | `SSHRELAY_CA_CERT`                 | 附加 PEM 根证书（`/etc/sshrelay-wss/ca.pem`）          |
+| `--ws-ping-interval <SECS>` | `30`           | —                                  | WS 协议层 Ping 保活间隔（秒，0 禁用）                         |
 
 ### 5.3 日志初始化
 

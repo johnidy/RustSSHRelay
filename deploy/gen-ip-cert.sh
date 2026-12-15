@@ -6,12 +6,12 @@
 #   ./deploy/gen-ip-cert.sh <VPS_IP> [OUTPUT_DIR] [DAYS]
 #
 # Example:
-#   ./deploy/gen-ip-cert.sh 203.0.113.10 /etc/sshrelay 3650
+#   ./deploy/gen-ip-cert.sh 203.0.113.10 /etc/sshrelay-wss 3650
 #
 # Outputs:
-#   <OUTPUT_DIR>/ca.pem      - Root CA public cert (copy to every machine A; SSHRELAY_CA_CERT)
-#   <OUTPUT_DIR>/server.pem  - Server cert signed by CA (keep on VPS; SSHRELAY_TLS_CERT)
-#   <OUTPUT_DIR>/server.key  - Server private key (keep on VPS, chmod 600; SSHRELAY_TLS_KEY)
+#   <OUTPUT_DIR>/ca.pem      - Root CA public cert (copy to every machine A; /etc/sshrelay-wss/ca.pem)
+#   <OUTPUT_DIR>/server.pem  - Server cert signed by CA (keep on VPS; --tls-cert)
+#   <OUTPUT_DIR>/server.key  - Server private key (keep on VPS, chmod 600; LoadCredential tls_key)
 #   (The temporary CA private key is deleted automatically so it cannot be leaked.)
 
 set -euo pipefail
@@ -79,7 +79,7 @@ chmod 644 "$OUT_DIR/ca.pem" "$OUT_DIR/server.pem"
 
 echo "Generated certificates for IP ${VPS_IP} in ${OUT_DIR}:"
 echo "  VPS:       ${OUT_DIR}/server.pem + ${OUT_DIR}/server.key (chmod 600)"
-echo "  Machine A: ${OUT_DIR}/ca.pem (copy to /etc/sshrelay/ca.pem)"
+echo "  Machine A: ${OUT_DIR}/ca.pem (copy to /etc/sshrelay-wss/ca.pem)"
 echo ""
 echo "Verify SAN extension:"
 openssl x509 -in "$OUT_DIR/server.pem" -noout -subject -dates -ext subjectAltName

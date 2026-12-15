@@ -75,14 +75,17 @@ VPS 被攻破的最坏影响是**拒绝服务**（断开隧道），无法窃听
   - agent 动态申请端口（frp 式）：需端口池/冲突/权限管理，复杂度不匹配 v1 规模，留 v2。
 - **路由变更需重启 server**：所有 control 连接短暂中断，各 agent 指数退避自动重连（秒级恢复）；已建立的 SSH 会话随进程重启断开（SSH 本身无会话迁移）。
 
-### 3.5 传输层扩展（`wss://` + `HTTPS_PROXY`，无域名兼容）
+### 3.5 传输层扩展与双套件并行部署（`wss://` + `HTTPS_PROXY`，无域名兼容）
 
-当 A 端位于仅放行网页流量的受限内网（封锁 7000 端口、对 443 做 TLS/HTTP 协议检测、或强制经 HTTP 代理出网）时，A ↔ VPS 的控制/工作链路可切换为 **WebSocket over TLS（`wss://`）+ 可选 HTTP `CONNECT` 代理**，而 **B ↔ VPS 的 visitor 端口保持裸 TCP 不变**（B 端依然零额外软件）：
+当部分 A 机位于仅放行网页流量的受限内网（封锁 7000 端口、对 443 做 TLS/HTTP 协议检测、或强制经 HTTP 代理出网）时，新增独立二进制 **`sshrelay-wss-server` + `sshrelay-wss-agent`**，可与已部署的经典 TCP 版 **`sshrelay-server`（:7000）在同一台 VPS 上并行运行、完全隔离**，且 **B 端依然零额外软件**：
 
-- **传输层正交抽象（`src/transport.rs`）**：将连接抽象为统一的 `RelayStream`（实现 `AsyncRead + AsyncWrite`），上层 `proto` 帧协议、多 A 注册、路由配对、心跳与 `copy_bidirectional` 全部零修改复用。
+- **零冲突双套件隔离**：
+  - 经典 TCP 套件：`/usr/local/bin/sshrelay-{server,agent}`、`/etc/sshrelay/token.env`、`sshrelay-{server,agent}.service`、控制端口 `:7000`、路由如 `12000` / `12001`。
+  - 新增 WSS 套件：`/usr/local/bin/sshrelay-wss-{server,agent}`、`/etc/sshrelay-wss/`（`token.env` + `server.pem` / `server.key` / `ca.pem`）、`sshrelay-wss-{server,agent}.service`、控制端口 `:443`、路由在已放行范围 `12000–12100` 内错开分配（如 `12050+`）。
+- **传输层正交抽象（`src/transport.rs`）**：将连接抽象为统一的 `RelayStream`（实现 `AsyncRead + AsyncWrite`），两套二进制共用 `proto` / `server` / `agent` 核心库。
 - **VPS 侧两种 TLS 形态**：
-  1. **内建原生 TLS 直出 `wss://`（无域名场景首选）**：`sshrelay-server` 绑定 `0.0.0.0:443`，加载 `deploy/gen-ip-cert.sh` 生成的私有 CA + 带 `SAN = IP:<VPS_IP>` 的服务端证书（无需域名、无需装 Nginx/Caddy）；A 端通过 `--ca-cert ca.pem` 校验证书签名与 IP SAN（RFC 6066，裸 IP 连接不发无效 SNI）。
-  2. **明文 `ws://` + Nginx/Caddy 反代（共用 443 场景）**：`sshrelay-server` 监听 `127.0.0.1:7000 --control-transport ws`，由反代在 443 终结 TLS 并将特定 `--ws-path` 转发给 server；非指定路径返回 `404 Not Found`。
+  1. **内建原生 TLS 直出 `wss://`（无域名场景首选）**：`sshrelay-wss-server` 绑定 `0.0.0.0:443`，加载 `deploy/gen-ip-cert.sh` 生成的私有 CA + 带 `SAN = IP:<VPS_IP>` 的服务端证书（无需域名、无需装 Nginx/Caddy）；A 端通过 `--ca-cert /etc/sshrelay-wss/ca.pem` 校验证书签名与 IP SAN（RFC 6066，裸 IP 连接不发无效 SNI）。
+  2. **明文 `ws://` + Nginx/Caddy 反代（共用 443 场景）**：`sshrelay-wss-server` 监听 `127.0.0.1:7443`（不传 `--tls-*`），由反代在 443 终结 TLS 并将特定 `--ws-path` 转发给 server；非指定路径返回 `404 Not Found`。
 - **A 端代理与保活**：
   - 按 `--proxy` / `SSHRELAY_PROXY` → `HTTPS_PROXY`/`HTTP_PROXY`（受 `NO_PROXY` 与 `--no-proxy` 控制）自动决定是否走 HTTP `CONNECT` 隧道（支持无认证与 Basic 认证），且将目标主机原样发给代理做远端 DNS 解析。
   - WS 适配器默认每 30s 发 WS 协议层 `Ping` 帧（对 SSH 密文完全透明），防止 Nginx/CDN/企业代理空闲超时掐断空闲 SSH work 连接；使用 0 字节 `Binary` 帧传递半关闭（half-close）信号，完整保留 TCP 语义。
@@ -208,14 +211,19 @@ RustSSHRelay/
 │   ├── server.rs               # bind/serve（多路由）、登录、配对、转发、清理
 │   ├── agent.rs                # 重连循环、心跳、work 处理
 │   └── bin/
-│       ├── sshrelay-server.rs  # clap CLI（--route 可重复 / --control-transport / --tls-*）→ server
-│       └── sshrelay-agent.rs   # clap CLI（--name / --server URL / --proxy / --ca-cert）→ agent
+│       ├── sshrelay-server.rs      # 经典 TCP 服务端 CLI（:7000）
+│       ├── sshrelay-agent.rs       # 经典 TCP 代理端 CLI
+│       ├── sshrelay-wss-server.rs  # 独立 WSS 服务端 CLI（默认 :443，支持原生 TLS/反代明文 WS）
+│       └── sshrelay-wss-agent.rs   # 独立 WSS 代理端 CLI（ws:// / wss:// + HTTP CONNECT 代理）
 ├── tests/relay.rs              # 进程内集成测试（TCP + WS + 原生 WSS IP SAN + HTTP CONNECT 代理）
 ├── deploy/
-│   ├── gen-ip-cert.sh          # 无域名自签 Root CA + SAN IP 证书生成脚本
-│   ├── sshrelay-server.service
-│   ├── sshrelay-agent.service
-│   └── token.env.example
+│   ├── gen-ip-cert.sh              # 无域名自签 Root CA + SAN IP 证书生成脚本
+│   ├── sshrelay-server.service     # 经典 TCP 服务端 systemd 单元
+│   ├── sshrelay-agent.service      # 经典 TCP 代理端 systemd 单元
+│   ├── token.env.example           # 经典 TCP 配置模板（/etc/sshrelay/token.env）
+│   ├── sshrelay-wss-server.service # 独立 WSS 服务端 systemd 单元（与 TCP 版并行）
+│   ├── sshrelay-wss-agent.service  # 独立 WSS 代理端 systemd 单元
+│   └── token-wss.env.example       # 独立 WSS 配置模板（/etc/sshrelay-wss/token.env）
 ├── docs/                       # 本文档目录
 └── README.md                   # 架构图、快速开始、部署（含 WSS/代理）、安全说明
 ```
@@ -251,7 +259,7 @@ RustSSHRelay/
 | 风险                 | 影响              | 缓解                                               |
 | ------------------ | --------------- | ------------------------------------------------ |
 | VPS 带宽/延迟成为瓶颈      | SSH 交互卡顿        | 选低延迟 VPS；转发面零解析开销；文档说明流量路径                       |
-| A 侧出网限制 7000 端口 / 强制 HTTP 代理 | 无法注册            | 切换 `--control-transport ws` + 443 原生 `wss://`（无域名用 `deploy/gen-ip-cert.sh` 自签 IP 证书 + `--ca-cert`）并配 `HTTPS_PROXY` |
+| A 侧出网限制 7000 端口 / 强制 HTTP 代理 | 无法注册            | 并行部署独立 `sshrelay-wss-server`（:443 原生 `wss://`，无域名用 `deploy/gen-ip-cert.sh` 自签 IP 证书）与 `sshrelay-wss-agent`（配 `--ca-cert` 与 `HTTPS_PROXY`），不影响原 `sshrelay-server` |
 | 路由端口被扫描爆破          | 对应 A 的 sshd 承压  | 密钥登录 + fail2ban（可覆盖 12000–12100 整段）；不常用 A 的路由可绑内网地址             |
 | 共享 token 下某台 A 被入侵 | 可冒充他名注册（DoS/钓鱼） | host key 校验使冒充可被 B 发现；入侵响应=全群换 token；v2 独立 token |
 | 路由变更需重启 server     | 全部隧道秒级中断        | agent 自动重连；文档建议低峰期操作；v2 热更新                      |
